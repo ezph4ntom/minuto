@@ -24,6 +24,9 @@ fn main() {
     let path = Path::new(&env::var("OUT_DIR").unwrap()).join("icon.res");
     fs::write(&path, res).unwrap();
     println!("cargo:rustc-link-arg-bins={}", path.display());
+    // The weather library is loaded the first time a forecast is fetched, not at start.
+    println!("cargo:rustc-link-arg-bins=/DELAYLOAD:winhttp.dll");
+    println!("cargo:rustc-link-arg-bins=delayimp.lib");
 }
 
 fn add(res: &mut Vec<u8>, kind: u16, id: u16, data: &[u8]) {

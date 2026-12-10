@@ -1,8 +1,8 @@
 [package]
 name = "minuto"
-version = "0.1.0"
+version = "0.2.0"
 edition = "2024"
-description = "A tiny desktop clock for Windows"
+description = "Tiny desktop widgets for Windows: clock, calendar, weather and more"
 license = "MIT"
 publish = false
 
@@ -14,11 +14,15 @@ features = [
     "Win32_Graphics_DirectWrite",
     "Win32_Graphics_Dxgi_Common",
     "Win32_Graphics_Gdi",
+    "Win32_Networking_WinHttp",
     "Win32_Security",
+    "Win32_Storage_FileSystem",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",
+    "Win32_System_Time",
     "Win32_UI_HiDpi",
+    "Win32_UI_Input_KeyboardAndMouse",
     "Win32_UI_WindowsAndMessaging",
 ]
 

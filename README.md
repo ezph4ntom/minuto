@@ -1,51 +1,92 @@
 # <img src="assets/minuto.svg" width="32" alt=""> Minuto
 
-A tiny desktop clock for Windows, written in Rust. It draws the clock from two small `.ini` files
-and wakes up about once a minute.
+Tiny desktop widgets for Windows, written in Rust: a clock, a calendar, the weather, system bars, a
+world clock and a countdown. Each one is drawn from a small `.ini` file, and Minuto only wakes up
+when something it shows can change.
 
-![The light and dark variants](assets/preview.png)
+![The widgets in their light variant](assets/preview.png)
 
 - Stays on the desktop, behind your windows, and remains visible after Win+D.
 - No taskbar or Alt+Tab entry, and it never takes the focus.
-- **Double-click** switches between the dark and light variants. **Right-click** quits.
-- One exe of about 180 KB. Its only direct dependency is the
+- **Drag** a widget to move it. **Double-click** switches between its variants, such as dark and
+  light. **Right-click** quits Minuto.
+- Each widget is optional. A widget that is off costs nothing.
+- One exe of about 300 KB. Its only direct dependency is the
   [`windows`](https://crates.io/crates/windows) crate.
 
-Measured once, on one PC, over the 10 minutes after a fresh start: about 3 MB of private working set
-and 0.03% of one core. Expect somewhat more memory after hours of use.
+Measured on one PC, each over the 10 minutes after a fresh start:
+
+| Widgets on | Private working set | CPU |
+|---|---|---|
+| The clock only | 3 to 4 MB | about 0.01% of one core |
+| All six | about 7 MB | about 0.3% of one core |
+
+Expect somewhat more memory after hours of use.
 
 ## Install
 
 You need [Rust](https://rustup.rs) with the MSVC toolchain.
 
-1. Copy the folder `example\Relogio` to your `Documents` folder.
+1. Copy the folder `example\Minuto` to your `Documents` folder.
 2. Run `powershell -ExecutionPolicy Bypass -File release.ps1`.
 3. Start `minuto.exe`.
 
 ## Make it yours
 
-Edit `Escuro.ini` (dark) and `Claro.ini` (light), then restart Minuto. `EscalaX` and `EscalaY`
-stretch the time, and `Cor` is the colour as red, green, blue, opacity.
+`Documents\Minuto\Minuto.ini` lists the widgets. Each section names a widget folder next to it:
 
-The position on the screen (`POSITION`) and the folder (`skins_folder`) are in `src/main.rs`.
+```ini
+[Relogio]
+X=660
+Y=175
+Variant=Escuro.ini
+```
 
-## What it reads
+`X` and `Y` are the top left corner in pixels, and `Variant` is the file it shows. `Active=0` turns a
+widget off. Minuto writes `X`, `Y` and `Variant` itself when you drag or double-click a widget, and
+reads the file when it starts.
 
-Two `.ini` files with the parts below. Everything else in them is ignored.
+Each widget folder has one `.ini` file per variant, here `Escuro.ini` (dark) and `Claro.ini`
+(light). Double-click goes through them in alphabetical order. Edit them, then restart Minuto:
+
+- **Meteo:** set `Latitude`, `Longitude` and `Lugar` to your place. It is Lisbon now.
+- **Contagem:** set `Data` (year-month-day) and `Evento`.
+- **Mundo:** set the cities and their Windows time zones. `tzutil /l` lists the zone names.
+- **Relogio:** `EscalaX` and `EscalaY` stretch the time.
+- **All of them:** `Cor` is the colour as red, green, blue, opacity.
+
+## What a widget file can use
 
 - Sections, `key=value`, full-line `;` comments, `#Variables#` and arithmetic in parentheses.
-- `Measure=Time` with `%H`, `%M`, `%A`, `%B` and `%#d`, in English.
-- `Meter=Image`: `SolidColor`, `W`, `H`.
-- `Meter=String`: `MeasureName`, `X`, `Y`, `StringAlign=CenterCenter`, `FontFace`, `FontWeight`,
-  `FontSize`, `FontColor`, `AntiAlias`, `TransformationMatrix`.
+- Measures, which give a value:
+  - `Measure=Time`: `Format` with `%H`, `%M`, `%S`, `%A`, `%B`, `%Y` and `%#d`, in English.
+    `TimeZone` shows another zone. A widget that shows `%S` is drawn every second.
+  - `Measure=CPU`, `Measure=Memory`, and `Measure=Disk` with `Drive`: a percentage, sampled every
+    `Update` seconds.
+  - `Measure=Countdown`: the days until `Date`.
+  - `Measure=Weather`: `Latitude`, `Longitude`, and `Format` with `%T` (temperature, °C) and `%I`
+    (a symbol for the sky). It is fetched every `Update` seconds, 1800 by default.
+- Meters, which draw:
+  - `Meter=Image`: a rectangle, `X`, `Y`, `W`, `H`, `SolidColor`. Together they set the widget's
+    size.
+  - `Meter=String`: `MeasureName` and/or `Text` (where `%1` is the value), `X`, `Y`,
+    `StringAlign` (`LeftCenter`, `CenterCenter` or `RightCenter`), `FontFace`, `FontWeight`,
+    `FontSize`, `FontColor`, `AntiAlias`, `TransformationMatrix`.
+  - `Meter=Bar`: `MeasureName`, `X`, `Y`, `W`, `H`, `BarColor`, and `SolidColor` behind it.
+  - `Meter=Calendar`: this month, from `X`, `Y`, with cells of `W` by `H`. Also the font keys,
+    `TodayColor`, `TodayFontColor`, `WeekStart` (1 Monday, 0 Sunday) and `Days`.
+
+Everything else in the files is ignored.
 
 ## Limits
 
-- The text placement was fitted to the two example files. Other fonts or sizes may be slightly off.
-- The position is fixed, and sizes do not scale with the display scaling.
+- The text placement was fitted to the clock's two texts. Other fonts or sizes may be slightly off.
+- Sizes do not scale with the display scaling.
 - It looks for `Documents` in your user folder, so a `Documents` folder moved to OneDrive needs a
-  change in `skins_folder`.
+  change in `folder` in `src/main.rs`.
 - Sleep and resume were only simulated, not tried on a PC that can sleep.
+
+Weather data by [Open-Meteo](https://open-meteo.com), which needs no account or key.
 
 ## License
 

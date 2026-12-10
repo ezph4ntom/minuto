@@ -1,20 +1,40 @@
 #![cfg_attr(not(test), windows_subsystem = "windows")]
 
+mod measure;
 mod render;
+mod settings;
 mod skin;
 
-use skin::{Meter, Skin};
+use measure::{Forecasts, Live, Shown};
+use skin::Skin;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-use windows::Win32::System::SystemInformation::{GetLocalTime, GetSystemTimeAsFileTime};
-use windows::Win32::System::Threading::{CreateMutexW, CreateWaitableTimerW, INFINITE, SetWaitableTimer};
+use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::Threading::{CreateMutexW, CreateWaitableTimerW, GetCurrentThreadId, INFINITE, SetWaitableTimer};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
+use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
 use windows::Win32::UI::WindowsAndMessaging::*;
 use windows::core::{HSTRING, Result, w};
 
-const FILES: [&str; 2] = ["Escuro.ini", "Claro.ini"];
-const POSITION: POINT = POINT { x: 660, y: 175 };
-const MINUTE: i64 = 60 * 10_000_000; // in FILETIME units
+struct Widget {
+    name: String,          // its section in Minuto.ini, and its folder
+    variants: Vec<String>, // the .ini files in its folder
+    variant: usize,
+    skin: Skin,
+    live: Live,
+    window: HWND,
+    at: POINT,
+    shown: Option<Vec<Shown>>,
+    drawn_before: bool,
+}
+
+/// A widget being moved with the mouse.
+struct Drag {
+    widget: usize,
+    from: POINT,
+    start: POINT,
+    moved: bool,
+}
 
 fn main() {
     if let Err(e) = unsafe { run() } {
@@ -25,30 +45,54 @@ fn main() {
 unsafe fn run() -> std::result::Result<(), String> {
     unsafe {
         let _ = SetProcessDpiAwarenessContext(DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2);
-        let mut variant = 0;
-        let mut skin = load(variant)?;
-        // Only one clock at a time. Windows frees the mutex when the process ends, however it ends.
+        let file = settings_file();
+        let bytes = std::fs::read(&file).map_err(|e| format!("{file}\n\nCould not be read: {e}"))?;
+        let entries = settings::read(&bytes).map_err(|e| format!("{file}\n\n{e}"))?;
+        if entries.is_empty() {
+            return Err(format!("{file}\n\nNo widget is on. Add a section for a widget folder."));
+        }
+        let mut forecasts = Forecasts::new();
+        let mut widgets = Vec::new();
+        for entry in &entries {
+            match open(entry, &mut forecasts) {
+                Ok(widget) => widgets.push(widget),
+                Err(e) => show_error(&e),
+            }
+        }
+        if widgets.is_empty() {
+            return Ok(()); // each problem was shown already
+        }
+        // Only one Minuto at a time. Windows frees the mutex when the process ends, however it ends.
         let _mutex = CreateMutexW(None, false, w!("Local\\Minuto")).map_err(|e| e.to_string())?;
         if GetLastError() == ERROR_ALREADY_EXISTS {
             return Ok(());
         }
-        let window = create_window().map_err(|e| format!("The window could not be created: {e}"))?;
+        for widget in &mut widgets {
+            widget.window = create_window(widget.at).map_err(|e| format!("The window could not be created: {e}"))?;
+        }
         let timer = CreateWaitableTimerW(None, false, None).map_err(|e| e.to_string())?;
-        let (mut shown, mut drawn_before) = (None, false);
+        let thread = GetCurrentThreadId();
+        let mut drag: Option<Drag> = None;
         loop {
-            let raised = keep_on_desktop(window);
+            let windows: Vec<HWND> = widgets.iter().map(|w| w.window).collect();
+            let raised = keep_on_desktop(&windows);
+            let now = utc_now();
+            forecasts.update(now, thread);
 
-            // Wake at the next minute, as an absolute time. Sleep and clock changes move it too.
-            let _ = SetWaitableTimer(timer, &next_minute(), 0, None, None, false);
-
-            let texts = current_texts(&skin);
-            if shown.as_ref() != Some(&texts) {
-                match render::draw(window, POSITION, &skin, &texts) {
-                    Ok(()) => (shown, drawn_before) = (Some(texts), true),
-                    Err(_) if drawn_before => {} // try again when it wakes next
-                    Err(e) => return Err(format!("Drawing failed: {e}")),
+            // Wake when something may change, as an absolute time. Sleep and clock changes move it too.
+            let mut wake = forecasts.next_fetch();
+            for widget in &mut widgets {
+                let shown = widget.live.shown(&widget.skin, now, &forecasts);
+                if widget.shown.as_ref() != Some(&shown) {
+                    match render::draw(widget.window, widget.at, &widget.skin, &shown) {
+                        Ok(()) => (widget.shown, widget.drawn_before) = (Some(shown), true),
+                        Err(_) if widget.drawn_before => {} // try again when it wakes next
+                        Err(e) => return Err(format!("Drawing {} failed: {e}", widget.name)),
+                    }
                 }
+                wake = wake.min(widget.live.next_change(&widget.skin, now));
             }
+            let _ = SetWaitableTimer(timer, &wake, 0, None, None, false);
 
             // Any message also wakes this, including WM_TIMECHANGE and WM_POWERBROADCAST.
             // Nothing announces that Win+D was undone, so that is checked for, but only until then.
@@ -56,15 +100,42 @@ unsafe fn run() -> std::result::Result<(), String> {
             MsgWaitForMultipleObjectsEx(Some(&[timer]), timeout, QS_ALLINPUT, MWMO_INPUTAVAILABLE);
             let mut msg = MSG::default();
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
-                match msg.message {
-                    WM_RBUTTONUP | WM_QUIT => return Ok(()),
-                    WM_LBUTTONDBLCLK => match load(1 - variant) {
-                        Ok(other) => {
-                            (skin, variant) = (other, 1 - variant);
-                            shown = None;
+                let index = widgets.iter().position(|w| w.window == msg.hwnd);
+                match (msg.message, index) {
+                    (WM_RBUTTONUP | WM_QUIT, _) => return Ok(()),
+                    (WM_LBUTTONDOWN, Some(i)) => {
+                        SetCapture(msg.hwnd);
+                        drag = Some(Drag { widget: i, from: msg.pt, start: widgets[i].at, moved: false });
+                    }
+                    (WM_MOUSEMOVE, _) => {
+                        if let Some(d) = &mut drag {
+                            let w = &mut widgets[d.widget];
+                            let at = POINT { x: d.start.x + msg.pt.x - d.from.x, y: d.start.y + msg.pt.y - d.from.y };
+                            if at != w.at {
+                                let keep = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                                let _ = SetWindowPos(w.window, None, at.x, at.y, 0, 0, keep);
+                                (w.at, d.moved) = (at, true);
+                            }
                         }
-                        Err(e) => show_error(&e),
-                    },
+                    }
+                    (WM_LBUTTONUP, _) => {
+                        let _ = ReleaseCapture();
+                        if let Some(d) = drag.take().filter(|d| d.moved) {
+                            let w = &widgets[d.widget];
+                            save(&w.name, &[("X", &w.at.x.to_string()), ("Y", &w.at.y.to_string())]);
+                        }
+                    }
+                    (WM_LBUTTONDBLCLK, Some(i)) => {
+                        let w = &mut widgets[i];
+                        let next = (w.variant + 1) % w.variants.len();
+                        match load(&w.name, &w.variants[next], &mut forecasts) {
+                            Ok((skin, live)) => {
+                                (w.skin, w.live, w.variant, w.shown) = (skin, live, next, None);
+                                save(&w.name, &[("Variant", &w.variants[next])]);
+                            }
+                            Err(e) => show_error(&e),
+                        }
+                    }
                     _ => {
                         DispatchMessageW(&msg);
                     }
@@ -74,33 +145,66 @@ unsafe fn run() -> std::result::Result<(), String> {
     }
 }
 
-fn skins_folder() -> String {
-    format!(r"{}\Documents\Relogio", std::env::var("USERPROFILE").unwrap_or_default())
+/// Where the settings and the widget folders are.
+fn folder() -> String {
+    format!(r"{}\Documents\Minuto", std::env::var("USERPROFILE").unwrap_or_default())
 }
 
-fn load(variant: usize) -> std::result::Result<Skin, String> {
-    let path = format!(r"{}\{}", skins_folder(), FILES[variant]);
-    let bytes = std::fs::read(&path).map_err(|e| format!("{path}\n\nCould not be read: {e}"))?;
-    Skin::parse(&bytes).map_err(|e| format!("{path}\n\n{e}"))
+fn settings_file() -> String {
+    format!(r"{}\Minuto.ini", folder())
 }
 
-fn current_texts(skin: &Skin) -> Vec<String> {
-    let now = unsafe { GetLocalTime() };
-    let text = |m: &Meter| match m {
-        Meter::Text(t) => skin::format_time(&t.format, &now).ok(),
-        Meter::Image { .. } => None,
+fn open(entry: &settings::Entry, forecasts: &mut Forecasts) -> std::result::Result<Widget, String> {
+    let path = format!(r"{}\{}", folder(), entry.name);
+    let files = std::fs::read_dir(&path).map_err(|e| format!("{path}\n\nCould not be read: {e}"))?;
+    let mut variants: Vec<String> = files
+        .filter_map(|f| f.ok()?.file_name().into_string().ok())
+        .filter(|name| name.to_lowercase().ends_with(".ini"))
+        .collect();
+    variants.sort_by_key(|name| name.to_lowercase());
+    let variant = match &entry.variant {
+        None if variants.is_empty() => return Err(format!("{path}\n\nThere is no .ini file in this folder.")),
+        None => 0,
+        Some(wanted) => variants.iter().position(|v| v.eq_ignore_ascii_case(wanted)).ok_or(format!(
+            "{}\n\n[{}] Variant: there is no {wanted} in {path}",
+            settings_file(),
+            entry.name
+        ))?,
     };
-    skin.meters.iter().filter_map(text).collect()
+    let (skin, live) = load(&entry.name, &variants[variant], forecasts)?;
+    let at = POINT { x: entry.at.0, y: entry.at.1 };
+    let window = HWND::default(); // made once Minuto knows it is the only one running
+    Ok(Widget { name: entry.name.clone(), variants, variant, skin, live, window, at, shown: None, drawn_before: false })
 }
 
-/// Whole UTC minutes start together with whole local minutes.
-fn next_minute() -> i64 {
+fn load(widget: &str, file: &str, forecasts: &mut Forecasts) -> std::result::Result<(Skin, Live), String> {
+    let path = format!(r"{}\{widget}\{file}", folder());
+    let bytes = std::fs::read(&path).map_err(|e| format!("{path}\n\nCould not be read: {e}"))?;
+    let skin = Skin::parse(&bytes).map_err(|e| format!("{path}\n\n{e}"))?;
+    let live = Live::new(&skin, forecasts).map_err(|e| format!("{path}\n\n{e}"))?;
+    Ok((skin, live))
+}
+
+/// Remembers a change in Minuto.ini, so it is still there next time.
+fn save(widget: &str, changes: &[(&str, &str)]) {
+    let file = settings_file();
+    let result = std::fs::read_to_string(&file).and_then(|mut text| {
+        for (key, value) in changes {
+            text = settings::set(&text, widget, key, value);
+        }
+        std::fs::write(&file, text)
+    });
+    if let Err(e) = result {
+        show_error(&format!("{file}\n\nCould not be saved: {e}"));
+    }
+}
+
+fn utc_now() -> i64 {
     let now = unsafe { GetSystemTimeAsFileTime() };
-    let now = ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64;
-    (now / MINUTE + 1) * MINUTE
+    ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64
 }
 
-unsafe fn create_window() -> Result<HWND> {
+unsafe fn create_window(at: POINT) -> Result<HWND> {
     unsafe {
         let instance = GetModuleHandleW(None)?.into();
         let class = WNDCLASSW {
@@ -111,14 +215,14 @@ unsafe fn create_window() -> Result<HWND> {
             lpszClassName: w!("Minuto"),
             ..Default::default()
         };
-        RegisterClassW(&class);
+        RegisterClassW(&class); // fails harmlessly for the second widget, as the class is there
         CreateWindowExW(
             WS_EX_LAYERED | WS_EX_TOOLWINDOW | WS_EX_NOACTIVATE,
             class.lpszClassName,
             w!("Minuto"),
             WS_POPUP,
-            POSITION.x,
-            POSITION.y,
+            at.x,
+            at.y,
             0,
             0,
             None,
@@ -129,24 +233,28 @@ unsafe fn create_window() -> Result<HWND> {
     }
 }
 
-/// The desktop owns the window, and Windows keeps an owned window above its owner. So when Win+D
-/// raises the desktop above everything, the clock is raised with it. When the desktop goes back
-/// down the clock stays up, so it also has to be put back directly above the desktop.
+/// The desktop owns the widgets, and Windows keeps owned windows above their owner. So when Win+D
+/// raises the desktop above everything, the widgets are raised with it. When the desktop goes back
+/// down they stay up, so they also have to be put back directly above the desktop.
 /// Returns whether the desktop is raised now.
-unsafe fn keep_on_desktop(window: HWND) -> bool {
+unsafe fn keep_on_desktop(windows: &[HWND]) -> bool {
     unsafe {
         let desktop = GetShellWindow();
-        if GetWindow(window, GW_OWNER).unwrap_or_default() != desktop {
-            SetWindowLongPtrW(window, GWLP_HWNDPARENT, desktop.0 as isize);
-        }
-        let above_desktop = GetWindow(desktop, GW_HWNDPREV).unwrap_or(HWND_BOTTOM);
-        if above_desktop != window {
-            let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
-            let _ = SetWindowPos(window, Some(above_desktop), 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
+        let below = |w: HWND| GetWindow(w, GW_HWNDNEXT).ok();
+        for &window in windows {
+            if GetWindow(window, GW_OWNER).unwrap_or_default() != desktop {
+                SetWindowLongPtrW(window, GWLP_HWNDPARENT, desktop.0 as isize);
+            }
+            // In place if there are only widgets between it and the desktop.
+            let mut under = std::iter::successors(below(window), |w| below(*w));
+            if under.find(|w| !windows.contains(w)) != Some(desktop) || !IsWindowVisible(window).as_bool() {
+                let above_desktop = GetWindow(desktop, GW_HWNDPREV).unwrap_or(HWND_BOTTOM);
+                let keep = SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
+                let _ = SetWindowPos(window, Some(above_desktop), 0, 0, 0, 0, keep | SWP_SHOWWINDOW);
+            }
         }
         // Normally there is nothing visible below the desktop.
-        std::iter::successors(GetWindow(desktop, GW_HWNDNEXT).ok(), |w| GetWindow(*w, GW_HWNDNEXT).ok())
-            .any(|w| IsWindowVisible(w).as_bool())
+        std::iter::successors(below(desktop), |w| below(*w)).any(|w| IsWindowVisible(w).as_bool())
     }
 }
 

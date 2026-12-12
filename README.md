@@ -8,8 +8,10 @@ when something it shows can change.
 
 - Stays on the desktop, behind your windows, and remains visible after Win+D.
 - No taskbar or Alt+Tab entry, and it never takes the focus.
-- **Drag** a widget to move it. **Double-click** switches between its variants, such as dark and
-  light. **Right-click** quits Minuto.
+- **Drag** a widget to move it. **Ctrl + click** locks all the widgets where they are, or unlocks
+  them: they blink once when locked and twice when unlocked.
+- **Double-click** switches between a widget's variants, such as dark and light. **Right-click**
+  quits Minuto.
 - Each widget is optional. A widget that is off costs nothing.
 - One exe of about 300 KB. Its only direct dependency is the
   [`windows`](https://crates.io/crates/windows) crate.
@@ -43,8 +45,8 @@ Variant=Escuro.ini
 ```
 
 `X` and `Y` are the top left corner in pixels, and `Variant` is the file it shows. `Active=0` turns a
-widget off. Minuto writes `X`, `Y` and `Variant` itself when you drag or double-click a widget, and
-reads the file when it starts.
+widget off, and `Locked=1` stops it from moving. Minuto writes `X`, `Y`, `Variant` and `Locked`
+itself when you drag, double-click or Ctrl + click a widget, and reads the file when it starts.
 
 Each widget folder has one `.ini` file per variant, here `Escuro.ini` (dark) and `Claro.ini`
 (light). Double-click goes through them in alphabetical order. Edit them, then restart Minuto:

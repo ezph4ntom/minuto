@@ -13,7 +13,8 @@ use windows::core::{HSTRING, Result, w};
 
 const IDENTITY: [f32; 6] = [1.0, 0.0, 0.0, 1.0, 0.0, 0.0];
 
-pub fn draw(hwnd: HWND, at: POINT, skin: &Skin, shown: &[Shown]) -> Result<()> {
+/// `opacity` fades the whole widget, from 0 to 255.
+pub fn draw(hwnd: HWND, at: POINT, skin: &Skin, shown: &[Shown], opacity: u8) -> Result<()> {
     unsafe {
         let info = BITMAPINFO {
             bmiHeader: BITMAPINFOHEADER {
@@ -34,7 +35,7 @@ pub fn draw(hwnd: HWND, at: POINT, skin: &Skin, shown: &[Shown]) -> Result<()> {
             let size = SIZE { cx: skin.width, cy: skin.height };
             let blend = BLENDFUNCTION {
                 BlendOp: AC_SRC_OVER as u8,
-                SourceConstantAlpha: 255,
+                SourceConstantAlpha: opacity,
                 AlphaFormat: AC_SRC_ALPHA as u8,
                 ..Default::default()
             };

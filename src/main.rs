@@ -10,6 +10,7 @@ use skin::Skin;
 use windows::Win32::Foundation::*;
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
+use windows::Win32::System::SystemServices::MK_CONTROL;
 use windows::Win32::System::Threading::{CreateMutexW, CreateWaitableTimerW, GetCurrentThreadId, INFINITE, SetWaitableTimer};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -26,6 +27,7 @@ struct Widget {
     at: POINT,
     shown: Option<Vec<Shown>>,
     drawn_before: bool,
+    locked: bool,
 }
 
 /// A widget being moved with the mouse.
@@ -84,7 +86,7 @@ unsafe fn run() -> std::result::Result<(), String> {
             for widget in &mut widgets {
                 let shown = widget.live.shown(&widget.skin, now, &forecasts);
                 if widget.shown.as_ref() != Some(&shown) {
-                    match render::draw(widget.window, widget.at, &widget.skin, &shown) {
+                    match render::draw(widget.window, widget.at, &widget.skin, &shown, 255) {
                         Ok(()) => (widget.shown, widget.drawn_before) = (Some(shown), true),
                         Err(_) if widget.drawn_before => {} // try again when it wakes next
                         Err(e) => return Err(format!("Drawing {} failed: {e}", widget.name)),
@@ -103,7 +105,16 @@ unsafe fn run() -> std::result::Result<(), String> {
                 let index = widgets.iter().position(|w| w.window == msg.hwnd);
                 match (msg.message, index) {
                     (WM_RBUTTONUP | WM_QUIT, _) => return Ok(()),
-                    (WM_LBUTTONDOWN, Some(i)) => {
+                    // Ctrl + click locks every widget where it is, or unlocks them.
+                    (WM_LBUTTONDOWN, Some(i)) if control(&msg) => {
+                        let locked = !widgets[i].locked;
+                        for w in &mut widgets {
+                            w.locked = locked;
+                            save(&w.name, &[("Locked", if locked { "1" } else { "0" })]);
+                        }
+                        blink(&widgets, if locked { 1 } else { 2 });
+                    }
+                    (WM_LBUTTONDOWN, Some(i)) if !widgets[i].locked => {
                         SetCapture(msg.hwnd);
                         drag = Some(Drag { widget: i, from: msg.pt, start: widgets[i].at, moved: false });
                     }
@@ -125,7 +136,7 @@ unsafe fn run() -> std::result::Result<(), String> {
                             save(&w.name, &[("X", &w.at.x.to_string()), ("Y", &w.at.y.to_string())]);
                         }
                     }
-                    (WM_LBUTTONDBLCLK, Some(i)) => {
+                    (WM_LBUTTONDBLCLK, Some(i)) if !control(&msg) => {
                         let w = &mut widgets[i];
                         let next = (w.variant + 1) % w.variants.len();
                         match load(&w.name, &w.variants[next], &mut forecasts) {
@@ -174,7 +185,8 @@ fn open(entry: &settings::Entry, forecasts: &mut Forecasts) -> std::result::Resu
     let (skin, live) = load(&entry.name, &variants[variant], forecasts)?;
     let at = POINT { x: entry.at.0, y: entry.at.1 };
     let window = HWND::default(); // made once Minuto knows it is the only one running
-    Ok(Widget { name: entry.name.clone(), variants, variant, skin, live, window, at, shown: None, drawn_before: false })
+    let (name, shown, locked) = (entry.name.clone(), None, entry.locked);
+    Ok(Widget { name, variants, variant, skin, live, window, at, shown, drawn_before: false, locked })
 }
 
 fn load(widget: &str, file: &str, forecasts: &mut Forecasts) -> std::result::Result<(Skin, Live), String> {
@@ -183,6 +195,25 @@ fn load(widget: &str, file: &str, forecasts: &mut Forecasts) -> std::result::Res
     let skin = Skin::parse(&bytes).map_err(|e| format!("{path}\n\n{e}"))?;
     let live = Live::new(&skin, forecasts).map_err(|e| format!("{path}\n\n{e}"))?;
     Ok((skin, live))
+}
+
+/// Whether Ctrl was held during a mouse message.
+fn control(msg: &MSG) -> bool {
+    msg.wParam.0 & MK_CONTROL.0 as usize != 0
+}
+
+/// Fades the widgets out and back in, `times` times, to show that the lock changed.
+fn blink(widgets: &[Widget], times: usize) {
+    for _ in 0..times {
+        for opacity in [60, 255] {
+            for w in widgets {
+                if let Some(shown) = &w.shown {
+                    let _ = render::draw(w.window, w.at, &w.skin, shown, opacity);
+                }
+            }
+            std::thread::sleep(std::time::Duration::from_millis(140));
+        }
+    }
 }
 
 /// Remembers a change in Minuto.ini, so it is still there next time.

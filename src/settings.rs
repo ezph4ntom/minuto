@@ -6,6 +6,7 @@ pub struct Entry {
     pub name: String, // also its folder
     pub at: (i32, i32),
     pub variant: Option<String>,
+    pub locked: bool, // dragging does not move it
 }
 
 /// The widgets that are on. A section is on unless it has Active=0.
@@ -16,7 +17,12 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             let value = lookup(pairs, key).unwrap_or("0").trim();
             value.parse().map_err(|_| format!("[{name}] {key}: \"{value}\" is not a whole number"))
         };
-        Ok(Entry { name: name.clone(), at: (int("X")?, int("Y")?), variant: lookup(pairs, "Variant").map(Into::into) })
+        Ok(Entry {
+            name: name.clone(),
+            at: (int("X")?, int("Y")?),
+            variant: lookup(pairs, "Variant").map(Into::into),
+            locked: lookup(pairs, "Locked").is_some_and(|l| l.trim() == "1"),
+        })
     };
     read_sections(bytes)?.iter().filter(|(_, pairs)| on(pairs)).map(entry).collect()
 }
@@ -63,8 +69,9 @@ mod tests {
         let on = read(TEXT.as_bytes()).unwrap();
         assert_eq!(on.len(), 1);
         assert_eq!((on[0].name.as_str(), on[0].at, on[0].variant.is_none()), ("relogio", (660, 175), true));
-        let on = read(b"[A]\nVariant=Claro.ini\n[B]\nActive=1\nX=-1280\n").unwrap();
+        let on = read(b"[A]\nVariant=Claro.ini\n[B]\nActive=1\nX=-1280\nLocked=1\n").unwrap();
         assert_eq!((on[0].at, on[0].variant.as_deref(), on[1].at), ((0, 0), Some("Claro.ini"), (-1280, 0)));
+        assert_eq!((on[0].locked, on[1].locked), (false, true));
         assert!(read(b"[A]\nX=1.5").err().unwrap().contains("[a] X: \"1.5\" is not a whole number"));
     }
 

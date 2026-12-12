@@ -8,9 +8,10 @@ mod skin;
 use measure::{Forecasts, Live, Shown};
 use skin::Skin;
 use windows::Win32::Foundation::*;
+use windows::Win32::Graphics::Gdi::{GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::SystemInformation::GetSystemTimeAsFileTime;
-use windows::Win32::System::SystemServices::MK_CONTROL;
+use windows::Win32::System::SystemServices::{MK_CONTROL, MK_SHIFT};
 use windows::Win32::System::Threading::{CreateMutexW, CreateWaitableTimerW, GetCurrentThreadId, INFINITE, SetWaitableTimer};
 use windows::Win32::UI::HiDpi::{DPI_AWARENESS_CONTEXT_PER_MONITOR_AWARE_V2, SetProcessDpiAwarenessContext};
 use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, SetCapture};
@@ -120,8 +121,12 @@ unsafe fn run() -> std::result::Result<(), String> {
                     }
                     (WM_MOUSEMOVE, _) => {
                         if let Some(d) = &mut drag {
+                            let mut at = POINT { x: d.start.x + msg.pt.x - d.from.x, y: d.start.y + msg.pt.y - d.from.y };
+                            // Holding Shift moves it freely.
+                            if msg.wParam.0 & MK_SHIFT.0 as usize == 0 {
+                                at = snap(at, d.widget, &widgets, msg.pt);
+                            }
                             let w = &mut widgets[d.widget];
-                            let at = POINT { x: d.start.x + msg.pt.x - d.from.x, y: d.start.y + msg.pt.y - d.from.y };
                             if at != w.at {
                                 let keep = SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER;
                                 let _ = SetWindowPos(w.window, None, at.x, at.y, 0, 0, keep);
@@ -230,6 +235,33 @@ fn save(widget: &str, changes: &[(&str, &str)]) {
     }
 }
 
+/// How close, in pixels, an edge or centre must come to a guide to jump onto it.
+const SNAP: i32 = 10;
+
+/// Moves a dragged widget onto the nearest guide: the edges and centre of the screen it is on,
+/// without the taskbar, and the edges and centres of the other widgets.
+fn snap(at: POINT, index: usize, widgets: &[Widget], cursor: POINT) -> POINT {
+    let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+    let _ = unsafe { GetMonitorInfoW(MonitorFromPoint(cursor, MONITOR_DEFAULTTONEAREST), &mut info) };
+    let work = info.rcWork;
+    let screen = (work.left, work.top, work.right - work.left, work.bottom - work.top);
+    let others = widgets.iter().enumerate().filter(|(i, _)| *i != index);
+    let boxes = others.map(|(_, w)| (w.at.x, w.at.y, w.skin.width, w.skin.height));
+    let (mut xs, mut ys) = (Vec::new(), Vec::new());
+    for (x, y, width, height) in boxes.chain([screen]) {
+        xs.extend([x, x + width / 2, x + width]);
+        ys.extend([y, y + height / 2, y + height]);
+    }
+    let me = &widgets[index].skin;
+    POINT { x: snap_axis(at.x, me.width, &xs), y: snap_axis(at.y, me.height, &ys) }
+}
+
+/// The start of a span of `length` moved so that its start, middle or end is on the closest guide.
+fn snap_axis(start: i32, length: i32, guides: &[i32]) -> i32 {
+    let moves = guides.iter().flat_map(|g| [0, length / 2, length].map(|offset| g - (start + offset)));
+    moves.filter(|m| m.abs() <= SNAP).min_by_key(|m| m.abs()).map_or(start, |m| start + m)
+}
+
 fn utc_now() -> i64 {
     let now = unsafe { GetSystemTimeAsFileTime() };
     ((now.dwHighDateTime as i64) << 32) | now.dwLowDateTime as i64
@@ -302,4 +334,20 @@ unsafe extern "system" fn window_proc(window: HWND, msg: u32, w: WPARAM, l: LPAR
 
 fn show_error(text: &str) {
     unsafe { MessageBoxW(None, &HSTRING::from(text), w!("Minuto"), MB_OK | MB_ICONERROR | MB_SETFOREGROUND) };
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn snapping() {
+        let guides = [0, 960, 1920];
+        assert_eq!(snap_axis(655, 600, &guides), 660); // the middle goes to 960
+        assert_eq!(snap_axis(640, 600, &guides), 640); // 20 px away: left alone
+        assert_eq!(snap_axis(-8, 600, &guides), 0); // the left edge
+        assert_eq!(snap_axis(1325, 600, &guides), 1320); // the right edge
+        assert_eq!(snap_axis(100, 600, &[]), 100);
+        assert_eq!(snap_axis(357, 600, &[660, 655]), 355); // the closest guide wins
+    }
 }

@@ -8,7 +8,9 @@ when something it shows can change.
 
 - Stays on the desktop, behind your windows, and remains visible after Win+D.
 - No taskbar or Alt+Tab entry, and it never takes the focus.
-- **Drag** a widget to move it. **Ctrl + click** locks all the widgets where they are, or unlocks
+- **Drag** a widget to move it. It snaps to the middle and edges of the screen and to the other
+  widgets, unless you hold Shift.
+- **Ctrl + click** locks all the widgets where they are, or unlocks
   them: they blink once when locked and twice when unlocked.
 - **Double-click** switches between a widget's variants, such as dark and light. **Right-click**
   quits Minuto.

@@ -4,18 +4,18 @@ Tiny desktop widgets for Windows, written in Rust: a clock, a calendar, the weat
 world clock and a countdown. Each one is drawn from a small `.ini` file, and Minuto only wakes up
 when something it shows can change.
 
-![The widgets in their light variant](assets/preview.png)
+![The widgets, with the clock in its glass style](assets/preview.png)
 
 - Stays on the desktop, behind your windows, and remains visible after Win+D.
-- No taskbar or Alt+Tab entry, and it never takes the focus.
+- No taskbar or Alt+Tab entry. It never takes the focus, except while its menu is open.
 - **Drag** a widget to move it. It snaps to the middle and edges of the screen and to the other
   widgets, unless you hold Shift.
-- **Ctrl + click** locks all the widgets where they are, or unlocks
-  them: they blink once when locked and twice when unlocked.
-- **Double-click** switches between a widget's variants, such as dark and light. **Right-click**
-  quits Minuto.
+- **Right-click** a widget for a small menu: lock the widgets where they are, change its style, turn
+  widgets on or off, or quit.
+- **Shortcuts:** double-click goes to the next style, and Ctrl + click locks or unlocks. The widgets
+  blink once when locked and twice when unlocked.
 - Each widget is optional. A widget that is off costs nothing.
-- One exe of about 300 KB. Its only direct dependency is the
+- One exe of about 320 KB. Its only direct dependency is the
   [`windows`](https://crates.io/crates/windows) crate.
 
 Measured on one PC, each over the 10 minutes after a fresh start:
@@ -48,10 +48,11 @@ Variant=Escuro.ini
 
 `X` and `Y` are the top left corner in pixels, and `Variant` is the file it shows. `Active=0` turns a
 widget off, and `Locked=1` stops it from moving. Minuto writes `X`, `Y`, `Variant` and `Locked`
-itself when you drag, double-click or Ctrl + click a widget, and reads the file when it starts.
+itself, and reads the file when it starts. The menu does all of this too.
 
-Each widget folder has one `.ini` file per variant, here `Escuro.ini` (dark) and `Claro.ini`
-(light). Double-click goes through them in alphabetical order. Edit them, then restart Minuto:
+Each widget folder has one `.ini` file per style, here `Escuro.ini` (dark) and `Claro.ini` (light).
+The clock also has `Vidro.ini` (glass). A new file in the folder is a new style. Edit them, then
+restart Minuto:
 
 - **Meteo:** set `Latitude`, `Longitude` and `Lugar` to your place. It is Lisbon now.
 - **Contagem:** set `Data` (year-month-day) and `Evento`.
@@ -63,7 +64,8 @@ Each widget folder has one `.ini` file per variant, here `Escuro.ini` (dark) and
 
 - Sections, `key=value`, full-line `;` comments, `#Variables#` and arithmetic in parentheses.
 - Measures, which give a value:
-  - `Measure=Time`: `Format` with `%H`, `%M`, `%S`, `%A`, `%B`, `%Y` and `%#d`, in English.
+  - `Measure=Time`: `Format` with `%H`, `%#H` (no leading zero), `%M`, `%S`, `%A`, `%a` (short),
+    `%B`, `%b` (short), `%Y` and `%#d`, in English.
     `TimeZone` shows another zone. A widget that shows `%S` is drawn every second.
   - `Measure=CPU`, `Measure=Memory`, and `Measure=Disk` with `Drive`: a percentage, sampled every
     `Update` seconds.
@@ -75,7 +77,8 @@ Each widget folder has one `.ini` file per variant, here `Escuro.ini` (dark) and
     size.
   - `Meter=String`: `MeasureName` and/or `Text` (where `%1` is the value), `X`, `Y`,
     `StringAlign` (`LeftCenter`, `CenterCenter` or `RightCenter`), `FontFace`, `FontWeight`,
-    `FontSize`, `FontColor`, `AntiAlias`, `TransformationMatrix`.
+    `FontSize`, `FontColor`, `AntiAlias`, `TransformationMatrix`. `Glass=1` draws
+    see-through letters with a bright edge.
   - `Meter=Bar`: `MeasureName`, `X`, `Y`, `W`, `H`, `BarColor`, and `SolidColor` behind it.
   - `Meter=Calendar`: this month, from `X`, `Y`, with cells of `W` by `H`. Also the font keys,
     `TodayColor`, `TodayFontColor`, `WeekStart` (1 Monday, 0 Sunday) and `Days`.

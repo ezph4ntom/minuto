@@ -57,6 +57,7 @@ pub struct Text {
     pub align: Align,
     pub font: Font,
     pub matrix: [f32; 6],
+    pub glass: bool, // see-through, with a bright edge
 }
 
 /// This month as a grid: a row of day names, then the days. (x, y) is the top left corner.
@@ -115,6 +116,7 @@ impl Skin {
                             Some(m) => parse_matrix(&m).map_err(|e| s.fail("TransformationMatrix", e))?,
                             None => [1.0, 0.0, 0.0, 1.0, 0.0, 0.0],
                         },
+                        glass: s.num_or("Glass", 0.0)? != 0.0,
                     })
                 }
                 "bar" => Meter::Bar {
@@ -377,9 +379,12 @@ pub fn format_time(format: &str, t: &SYSTEMTIME) -> Result<String, String> {
             [b'S', ..] => (format!("{:02}", t.wSecond), 1),
             [b'A', ..] => (DAYS[t.wDayOfWeek as usize % 7].into(), 1),
             [b'B', ..] => (MONTHS[(t.wMonth as usize + 11) % 12].into(), 1),
+            [b'a', ..] => (DAYS[t.wDayOfWeek as usize % 7][..3].into(), 1),
+            [b'b', ..] => (MONTHS[(t.wMonth as usize + 11) % 12][..3].into(), 1),
+            [b'#', b'H', ..] => (t.wHour.to_string(), 2),
             [b'Y', ..] => (t.wYear.to_string(), 1),
             [b'#', b'd', ..] => (t.wDay.to_string(), 2),
-            _ => return Err(format!("unsupported code in \"{format}\" (known: %H %M %S %A %B %Y %#d)")),
+            _ => return Err(format!("unsupported code in \"{format}\" (known: %H %#H %M %S %A %a %B %b %Y %#d)")),
         };
         out.push_str(&text);
         rest = &code[length..];
@@ -640,6 +645,8 @@ AntiAlias=1
         assert_eq!(format_time("%A, %#d %B", &t).unwrap(), "Saturday, 28 February");
         (t.wYear, t.wSecond) = (2027, 7);
         assert_eq!(format_time("%H:%M:%S %Y", &t).unwrap(), "00:00:07 2027");
+        (t.wMonth, t.wDay, t.wDayOfWeek, t.wHour, t.wMinute) = (4, 1, 2, 9, 41);
+        assert_eq!(format_time("%a %b %#d, %#H:%M", &t).unwrap(), "Tue Apr 1, 9:41");
         for bad in ["%Q", "%", "%#", "%#é", "%é"] {
             assert!(format_time(bad, &t).is_err(), "{bad}");
         }

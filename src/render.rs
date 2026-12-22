@@ -1,7 +1,7 @@
 //! Draws a widget with Direct2D and puts it on its layered window. Everything is released afterwards.
 
 use crate::measure::Shown;
-use crate::skin::{self, Align, Calendar, Color, Font, Meter, Skin};
+use crate::skin::{self, Align, Calendar, Color, Font, Meter, Skin, Text};
 use windows::Win32::Foundation::{COLORREF, HWND, POINT, RECT, SIZE};
 use windows::Win32::Graphics::Direct2D::Common::*;
 use windows::Win32::Graphics::Direct2D::*;
@@ -78,6 +78,7 @@ unsafe fn paint(dc: HDC, skin: &Skin, shown: &[Shown]) -> Result<()> {
                         pen.rectangle([*x, *y, w * fill, *h], color, (h / 2.0).min(w * fill / 2.0))?;
                     }
                 }
+                (Meter::Text(t), Shown::Text(text)) if t.glass => pen.glass(&d2d, t, text)?,
                 (Meter::Text(t), Shown::Text(text)) => {
                     let format = pen.format(&t.font)?;
                     pen.write(&format, &t.font, t.font.color, (t.x, t.y), t.align, t.matrix, text)?;
@@ -172,6 +173,95 @@ impl Pen<'_> {
             self.target.DrawTextLayout(Default::default(), &layout, &brush, D2D1_DRAW_TEXT_OPTIONS_NONE);
             self.target.SetTransform(&IDENTITY as *const [f32; 6] as *const _);
             Ok(())
+        }
+    }
+
+    /// Writes see-through text with a bright edge, like glass. The colour's opacity is the glass's.
+    /// It is drawn from the outlines of the letters, with the middle of its digits exactly at y.
+    unsafe fn glass(&self, d2d: &ID2D1Factory, t: &Text, text: &str) -> Result<()> {
+        unsafe {
+            let face = self.face(&t.font)?;
+            let mut design = DWRITE_FONT_METRICS::default();
+            face.GetMetrics(&mut design);
+            let em = t.font.size * 96.0 / 72.0;
+            let scale = em / design.designUnitsPerEm as f32;
+
+            // The digit 0 is added to measure how tall digits are.
+            let chars: Vec<u32> = text.chars().chain(['0']).map(|c| c as u32).collect();
+            let mut glyphs = vec![0u16; chars.len()];
+            face.GetGlyphIndices(chars.as_ptr(), chars.len() as u32, glyphs.as_mut_ptr())?;
+            let mut metrics = vec![DWRITE_GLYPH_METRICS::default(); chars.len()];
+            face.GetDesignGlyphMetrics(glyphs.as_ptr(), glyphs.len() as u32, metrics.as_mut_ptr(), false)?;
+            // The top and bottom of the ink, upwards from the baseline.
+            let ink = |m: &DWRITE_GLYPH_METRICS| {
+                let bottom = m.verticalOriginY - m.advanceHeight as i32 + m.bottomSideBearing;
+                ((m.verticalOriginY - m.topSideBearing) as f32 * scale, bottom as f32 * scale)
+            };
+            let middle = |m| (ink(m).0 + ink(m).1) / 2.0;
+            let zero = metrics.pop().unwrap_or_default();
+            let advances: Vec<f32> = metrics.iter().map(|m| m.advanceWidth as f32 * scale).collect();
+            // A colon sits on the baseline, so it is raised to the middle of the digits.
+            let raise = |(c, m): (&u32, _)| if *c == ':' as u32 { middle(&zero) - middle(m) } else { 0.0 };
+            let offsets: Vec<DWRITE_GLYPH_OFFSET> = (chars.iter().zip(&metrics))
+                .map(|pair| DWRITE_GLYPH_OFFSET { advanceOffset: 0.0, ascenderOffset: raise(pair) })
+                .collect();
+
+            let letters = d2d.CreatePathGeometry()?;
+            let sink = letters.Open()?;
+            let (advance, offset) = (Some(advances.as_ptr()), Some(offsets.as_ptr()));
+            face.GetGlyphRunOutline(em, glyphs.as_ptr(), advance, offset, metrics.len() as u32, false, false, &sink)?;
+            sink.Close()?;
+            // Some fonts build a letter from overlapping parts. Only the outer edge must show.
+            let shape = d2d.CreatePathGeometry()?;
+            let sink = shape.Open()?;
+            letters.Outline(None, 0.05, &sink)?;
+            sink.Close()?;
+
+            let width: f32 = advances.iter().sum();
+            let x = match t.align {
+                Align::Left => t.x,
+                Align::Center => t.x - width / 2.0,
+                Align::Right => t.x - width,
+            };
+            let y = t.y + middle(&zero);
+            let [a, b, c, d, dx, dy] = t.matrix;
+            let placed = [a, b, c, d, x * a + y * c + dx, x * b + y * d + dy];
+            self.target.SetTransform(&placed as *const [f32; 6] as *const _);
+            let (top, bottom) = ink(&zero);
+            let [red, green, blue, alpha] = t.font.color;
+            let shade = |stops: [(f32, f32); 3]| {
+                let stops = stops.map(|(position, a)| D2D1_GRADIENT_STOP {
+                    position,
+                    color: D2D1_COLOR_F { r: red, g: green, b: blue, a },
+                });
+                let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
+                let mut line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
+                (line.startPoint.Y, line.endPoint.Y) = (-top, -bottom);
+                self.target.CreateLinearGradientBrush(&line, None, &stops)
+            };
+            let body = shade([(0.0, alpha), (0.55, alpha * 0.7), (1.0, alpha * 0.85)])?;
+            let edge = shade([(0.0, 0.95), (0.5, 0.45), (1.0, 0.8)])?;
+            self.target.FillGeometry(&shape, &body, None);
+            self.target.DrawGeometry(&shape, &edge, (em * 0.009).max(1.0), None);
+            self.target.SetTransform(&IDENTITY as *const [f32; 6] as *const _);
+            Ok(())
+        }
+    }
+
+    /// The font's outlines, or those of Segoe UI if it is not installed.
+    unsafe fn face(&self, font: &Font) -> Result<IDWriteFontFace> {
+        unsafe {
+            let mut fonts = None;
+            self.dwrite.GetSystemFontCollection(&mut fonts, false)?;
+            let fonts = fonts.ok_or_else(windows::core::Error::empty)?;
+            let (mut index, mut exists) = (0, Default::default());
+            fonts.FindFamilyName(&HSTRING::from(&font.face), &mut index, &mut exists)?;
+            if !exists.as_bool() {
+                fonts.FindFamilyName(w!("Segoe UI"), &mut index, &mut exists)?;
+            }
+            let weight = DWRITE_FONT_WEIGHT(font.weight);
+            let family = fonts.GetFontFamily(index)?;
+            family.GetFirstMatchingFont(weight, DWRITE_FONT_STRETCH_NORMAL, DWRITE_FONT_STYLE_NORMAL)?.CreateFontFace()
         }
     }
 

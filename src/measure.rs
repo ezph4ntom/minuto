@@ -185,6 +185,7 @@ struct Forecast {
     now: Option<Weather>,
     due: i64,
     busy: bool,
+    used: bool, // by a widget that is on
 }
 
 impl Forecasts {
@@ -199,12 +200,18 @@ impl Forecasts {
             self.list[i].every = self.list[i].every.min(every);
             return i;
         }
-        self.list.push(Forecast { place, every, now: None, due: 0, busy: false });
+        self.list.push(Forecast { place, every, now: None, due: 0, busy: false, used: true });
         self.list.len() - 1
     }
 
     /// Takes in finished fetches and starts the ones that are due. Each fetch wakes `thread` when it ends.
-    pub fn update(&mut self, now: i64, thread: u32) {
+    pub fn update<'a>(&mut self, now: i64, thread: u32, widgets: impl Iterator<Item = &'a Live>) {
+        let used: Vec<usize> = (widgets.flat_map(|w| &w.states))
+            .filter_map(|s| if let State::Weather(i) = s { Some(*i) } else { None })
+            .collect();
+        for (i, f) in self.list.iter_mut().enumerate() {
+            f.used = used.contains(&i);
+        }
         while let Ok((i, weather)) = self.results.try_recv() {
             let f = &mut self.list[i];
             f.busy = false;
@@ -213,7 +220,7 @@ impl Forecasts {
                 None => f.due = now + 60 * SECOND, // offline, or just woken from sleep
             }
         }
-        for (i, f) in self.list.iter_mut().enumerate().filter(|(_, f)| !f.busy && now >= f.due) {
+        for (i, f) in self.list.iter_mut().enumerate().filter(|(_, f)| f.used && !f.busy && now >= f.due) {
             f.busy = true;
             let (sender, place) = (self.sender.clone(), f.place);
             std::thread::spawn(move || {
@@ -224,7 +231,7 @@ impl Forecasts {
     }
 
     pub fn next_fetch(&self) -> i64 {
-        self.list.iter().filter(|f| !f.busy).map(|f| f.due).min().unwrap_or(i64::MAX)
+        self.list.iter().filter(|f| f.used && !f.busy).map(|f| f.due).min().unwrap_or(i64::MAX)
     }
 }
 

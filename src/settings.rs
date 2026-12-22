@@ -7,11 +7,11 @@ pub struct Entry {
     pub at: (i32, i32),
     pub variant: Option<String>,
     pub locked: bool, // dragging does not move it
+    pub on: bool,
 }
 
-/// The widgets that are on. A section is on unless it has Active=0.
+/// Every widget with a section. It is on unless the section has Active=0.
 pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {
-    let on = |pairs: &_| lookup(pairs, "Active").is_none_or(|a| a.trim() != "0");
     let entry = |(name, pairs): &(String, _)| {
         let int = |key| {
             let value = lookup(pairs, key).unwrap_or("0").trim();
@@ -22,9 +22,10 @@ pub fn read(bytes: &[u8]) -> Result<Vec<Entry>, String> {
             at: (int("X")?, int("Y")?),
             variant: lookup(pairs, "Variant").map(Into::into),
             locked: lookup(pairs, "Locked").is_some_and(|l| l.trim() == "1"),
+            on: lookup(pairs, "Active").is_none_or(|a| a.trim() != "0"),
         })
     };
-    read_sections(bytes)?.iter().filter(|(_, pairs)| on(pairs)).map(entry).collect()
+    read_sections(bytes)?.iter().map(entry).collect()
 }
 
 /// Sets `key` in `section`, and leaves everything else in the text as it was.
@@ -65,9 +66,9 @@ mod tests {
     const TEXT: &str = "; Widgets\n[Relogio]\nX=660\nY=175\n\n[Meteo]\nActive=0\n;X=1\nX=10\n";
 
     #[test]
-    fn reads_the_widgets_that_are_on() {
+    fn reads_the_widgets() {
         let on = read(TEXT.as_bytes()).unwrap();
-        assert_eq!(on.len(), 1);
+        assert_eq!(on.iter().map(|e| e.on).collect::<Vec<_>>(), [true, false]);
         assert_eq!((on[0].name.as_str(), on[0].at, on[0].variant.is_none()), ("relogio", (660, 175), true));
         let on = read(b"[A]\nVariant=Claro.ini\n[B]\nActive=1\nX=-1280\nLocked=1\n").unwrap();
         assert_eq!((on[0].at, on[0].variant.as_deref(), on[1].at), ((0, 0), Some("Claro.ini"), (-1280, 0)));

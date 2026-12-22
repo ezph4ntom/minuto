@@ -51,12 +51,12 @@ unsafe fn run() -> std::result::Result<(), String> {
         let file = settings_file();
         let bytes = std::fs::read(&file).map_err(|e| format!("{file}\n\nCould not be read: {e}"))?;
         let entries = settings::read(&bytes).map_err(|e| format!("{file}\n\n{e}"))?;
-        if entries.is_empty() {
+        if !entries.iter().any(|e| e.on) {
             return Err(format!("{file}\n\nNo widget is on. Add a section for a widget folder."));
         }
         let mut forecasts = Forecasts::new();
         let mut widgets = Vec::new();
-        for entry in &entries {
+        for entry in entries.iter().filter(|e| e.on) {
             match open(entry, &mut forecasts) {
                 Ok(widget) => widgets.push(widget),
                 Err(e) => show_error(&e),
@@ -80,7 +80,7 @@ unsafe fn run() -> std::result::Result<(), String> {
             let windows: Vec<HWND> = widgets.iter().map(|w| w.window).collect();
             let raised = keep_on_desktop(&windows);
             let now = utc_now();
-            forecasts.update(now, thread);
+            forecasts.update(now, thread, widgets.iter().map(|w| &w.live));
 
             // Wake when something may change, as an absolute time. Sleep and clock changes move it too.
             let mut wake = forecasts.next_fetch();
@@ -105,16 +105,26 @@ unsafe fn run() -> std::result::Result<(), String> {
             while PeekMessageW(&mut msg, None, 0, 0, PM_REMOVE).as_bool() {
                 let index = widgets.iter().position(|w| w.window == msg.hwnd);
                 match (msg.message, index) {
-                    (WM_RBUTTONUP | WM_QUIT, _) => return Ok(()),
-                    // Ctrl + click locks every widget where it is, or unlocks them.
-                    (WM_LBUTTONDOWN, Some(i)) if control(&msg) => {
-                        let locked = !widgets[i].locked;
-                        for w in &mut widgets {
-                            w.locked = locked;
-                            save(&w.name, &[("Locked", if locked { "1" } else { "0" })]);
+                    (WM_QUIT, _) => return Ok(()),
+                    (WM_RBUTTONUP, Some(i)) => {
+                        if drag.take().is_some() {
+                            let _ = ReleaseCapture();
                         }
-                        blink(&widgets, if locked { 1 } else { 2 });
+                        let folders = widget_folders();
+                        match menu(&widgets, i, &folders, msg.pt) {
+                            LOCK => lock(&mut widgets, i),
+                            QUIT => return Ok(()),
+                            id if id >= WIDGETS => {
+                                if let Err(e) = toggle(&mut widgets, &folders[id - WIDGETS], msg.pt, &mut forecasts) {
+                                    show_error(&e);
+                                }
+                            }
+                            id if id >= STYLES => restyle(&mut widgets[i], id - STYLES, &mut forecasts),
+                            _ => {} // closed without choosing
+                        }
                     }
+                    // Ctrl + click locks every widget where it is, or unlocks them.
+                    (WM_LBUTTONDOWN, Some(i)) if control(&msg) => lock(&mut widgets, i),
                     (WM_LBUTTONDOWN, Some(i)) if !widgets[i].locked => {
                         SetCapture(msg.hwnd);
                         drag = Some(Drag { widget: i, from: msg.pt, start: widgets[i].at, moved: false });
@@ -142,15 +152,8 @@ unsafe fn run() -> std::result::Result<(), String> {
                         }
                     }
                     (WM_LBUTTONDBLCLK, Some(i)) if !control(&msg) => {
-                        let w = &mut widgets[i];
-                        let next = (w.variant + 1) % w.variants.len();
-                        match load(&w.name, &w.variants[next], &mut forecasts) {
-                            Ok((skin, live)) => {
-                                (w.skin, w.live, w.variant, w.shown) = (skin, live, next, None);
-                                save(&w.name, &[("Variant", &w.variants[next])]);
-                            }
-                            Err(e) => show_error(&e),
-                        }
+                        let next = (widgets[i].variant + 1) % widgets[i].variants.len();
+                        restyle(&mut widgets[i], next, &mut forecasts);
                     }
                     _ => {
                         DispatchMessageW(&msg);
@@ -200,6 +203,122 @@ fn load(widget: &str, file: &str, forecasts: &mut Forecasts) -> std::result::Res
     let skin = Skin::parse(&bytes).map_err(|e| format!("{path}\n\n{e}"))?;
     let live = Live::new(&skin, forecasts).map_err(|e| format!("{path}\n\n{e}"))?;
     Ok((skin, live))
+}
+
+// What the menu returns: one of these, or STYLES or WIDGETS plus an index. 0 is nothing.
+const LOCK: usize = 1;
+const QUIT: usize = 2;
+const STYLES: usize = 1000;
+const WIDGETS: usize = 2000;
+
+/// Shows the right-click menu of widget `index` and returns what was chosen.
+unsafe fn menu(widgets: &[Widget], index: usize, folders: &[String], at: POINT) -> usize {
+    unsafe {
+        let add = |menu: HMENU, flags: MENU_ITEM_FLAGS, id: usize, text: &str| {
+            let _ = AppendMenuW(menu, flags, id, &HSTRING::from(text.replace('&', "&&")));
+        };
+        let check = |on: bool| if on { MF_CHECKED } else { MF_UNCHECKED };
+        let new = || CreatePopupMenu().unwrap_or_default();
+        let (all, styles, shown) = (new(), new(), new());
+        let widget = &widgets[index];
+        for (i, file) in widget.variants.iter().enumerate().take(WIDGETS - STYLES) {
+            add(styles, check(i == widget.variant), STYLES + i, &file[..file.len() - ".ini".len()]);
+        }
+        for (i, name) in folders.iter().enumerate() {
+            let on = find(widgets, name).is_some();
+            // The last widget stays, because without one there is nothing to right-click.
+            let last = if on && widgets.len() == 1 { MF_GRAYED } else { MF_ENABLED };
+            add(shown, check(on) | last, WIDGETS + i, name);
+        }
+        add(all, check(widget.locked), LOCK, "Lock");
+        add(all, MF_POPUP, styles.0 as usize, "Style");
+        add(all, MF_POPUP, shown.0 as usize, "Widgets");
+        add(all, MF_SEPARATOR, 0, "");
+        add(all, MF_STRING, QUIT, "Quit");
+
+        // A menu closes on a click elsewhere only if its window is in front. A widget must not come
+        // to the front, as the desktop that owns it could follow, so a hidden window does.
+        let before = GetForegroundWindow();
+        let (style, none) = (WS_EX_TOOLWINDOW, w!(""));
+        let front = CreateWindowExW(style, w!("STATIC"), none, WS_POPUP, 0, 0, 0, 0, None, None, None, None);
+        let mut chosen = 0;
+        if let Ok(front) = front {
+            let _ = SetForegroundWindow(front);
+            let flags = TPM_RETURNCMD | TPM_NONOTIFY | TPM_RIGHTBUTTON;
+            chosen = TrackPopupMenuEx(all, flags.0, at.x, at.y, front, None).0 as usize;
+            if GetForegroundWindow() == front {
+                let _ = SetForegroundWindow(before);
+            }
+            let _ = DestroyWindow(front);
+        }
+        let _ = DestroyMenu(all); // and the two inside it
+        chosen
+    }
+}
+
+fn find(widgets: &[Widget], name: &str) -> Option<usize> {
+    widgets.iter().position(|w| w.name.eq_ignore_ascii_case(name))
+}
+
+/// The folders that can be widgets, by name.
+fn widget_folders() -> Vec<String> {
+    let entries = std::fs::read_dir(folder()).into_iter().flatten().flatten();
+    let mut names: Vec<String> =
+        entries.filter(|e| e.path().is_dir()).filter_map(|e| e.file_name().into_string().ok()).collect();
+    names.sort_by_key(|name| name.to_lowercase());
+    names
+}
+
+/// Locks every widget where it is, or unlocks them if widget `index` is locked.
+fn lock(widgets: &mut [Widget], index: usize) {
+    let locked = !widgets[index].locked;
+    for w in &mut *widgets {
+        w.locked = locked;
+        save(&w.name, &[("Locked", if locked { "1" } else { "0" })]);
+    }
+    blink(widgets, if locked { 1 } else { 2 });
+}
+
+/// Shows another of the widget's variants.
+fn restyle(w: &mut Widget, variant: usize, forecasts: &mut Forecasts) {
+    match load(&w.name, &w.variants[variant], forecasts) {
+        Ok((skin, live)) => {
+            (w.skin, w.live, w.variant, w.shown) = (skin, live, variant, None);
+            save(&w.name, &[("Variant", &w.variants[variant])]);
+        }
+        Err(e) => show_error(&e),
+    }
+}
+
+/// Turns a widget off, or on. One that was never on appears at `at`.
+fn toggle(
+    widgets: &mut Vec<Widget>,
+    name: &str,
+    at: POINT,
+    forecasts: &mut Forecasts,
+) -> std::result::Result<(), String> {
+    if let Some(i) = find(widgets, name) {
+        let window = widgets.remove(i).window;
+        unsafe {
+            let _ = DestroyWindow(window);
+            // window_proc asks to quit when a window is destroyed. Not this time.
+            let _ = PeekMessageW(&mut MSG::default(), None, WM_QUIT, WM_QUIT, PM_REMOVE);
+        }
+        save(name, &[("Active", "0")]);
+        return Ok(());
+    }
+    let file = settings_file();
+    let bytes = std::fs::read(&file).map_err(|e| format!("{file}\n\nCould not be read: {e}"))?;
+    let entries = settings::read(&bytes).map_err(|e| format!("{file}\n\n{e}"))?;
+    let known = entries.into_iter().find(|e| e.name.eq_ignore_ascii_case(name));
+    let new = settings::Entry { name: name.into(), at: (at.x, at.y), variant: None, locked: false, on: true };
+    let mut widget = open(&known.unwrap_or(new), forecasts)?;
+    widget.locked = widgets.first().is_some_and(|w| w.locked);
+    widget.window = unsafe { create_window(widget.at) }.map_err(|e| format!("The window could not be created: {e}"))?;
+    let (x, y, locked) = (widget.at.x.to_string(), widget.at.y.to_string(), if widget.locked { "1" } else { "0" });
+    save(name, &[("Active", "1"), ("X", &x), ("Y", &y), ("Locked", locked)]);
+    widgets.push(widget);
+    Ok(())
 }
 
 /// Whether Ctrl was held during a mouse message.

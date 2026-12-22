@@ -107,9 +107,7 @@ unsafe fn run() -> std::result::Result<(), String> {
                 match (msg.message, index) {
                     (WM_QUIT, _) => return Ok(()),
                     (WM_RBUTTONUP, Some(i)) => {
-                        if drag.take().is_some() {
-                            let _ = ReleaseCapture();
-                        }
+                        end_drag(&mut drag, &widgets);
                         let folders = widget_folders();
                         match menu(&widgets, i, &folders, msg.pt) {
                             LOCK => lock(&mut widgets, i),
@@ -145,11 +143,7 @@ unsafe fn run() -> std::result::Result<(), String> {
                         }
                     }
                     (WM_LBUTTONUP, _) => {
-                        let _ = ReleaseCapture();
-                        if let Some(d) = drag.take().filter(|d| d.moved) {
-                            let w = &widgets[d.widget];
-                            save(&w.name, &[("X", &w.at.x.to_string()), ("Y", &w.at.y.to_string())]);
-                        }
+                        end_drag(&mut drag, &widgets);
                     }
                     (WM_LBUTTONDBLCLK, Some(i)) if !control(&msg) => {
                         let next = (widgets[i].variant + 1) % widgets[i].variants.len();
@@ -351,6 +345,15 @@ fn save(widget: &str, changes: &[(&str, &str)]) {
     });
     if let Err(e) = result {
         show_error(&format!("{file}\n\nCould not be saved: {e}"));
+    }
+}
+
+/// Ends a drag, and remembers where the widget was left.
+fn end_drag(drag: &mut Option<Drag>, widgets: &[Widget]) {
+    let _ = unsafe { ReleaseCapture() };
+    if let Some(d) = drag.take().filter(|d| d.moved) {
+        let w = &widgets[d.widget];
+        save(&w.name, &[("X", &w.at.x.to_string()), ("Y", &w.at.y.to_string())]);
     }
 }
 

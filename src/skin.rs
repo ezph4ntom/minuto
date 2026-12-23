@@ -9,6 +9,14 @@ pub struct Skin {
     pub height: i32,
     pub meters: Vec<Meter>,
     pub measures: Vec<Measure>,
+    pub menu: Vec<Choice>,
+}
+
+/// A variable that the right-click menu can change.
+pub struct Choice {
+    pub name: String,
+    pub options: Vec<(String, String)>, // what the menu says, and the value
+    pub chosen: Option<usize>,
 }
 
 /// Where a value comes from.
@@ -57,7 +65,7 @@ pub struct Text {
     pub align: Align,
     pub font: Font,
     pub matrix: [f32; 6],
-    pub glass: bool, // see-through, with a bright edge
+    pub glass: bool, // see-through, with a lit edge
 }
 
 /// This month as a grid: a row of day names, then the days. (x, y) is the top left corner.
@@ -83,7 +91,10 @@ impl Skin {
             vars.push((key.clone(), value));
         }
 
-        let mut skin = Skin { width: 0, height: 0, meters: Vec::new(), measures: Vec::new() };
+        let mut skin = Skin { width: 0, height: 0, meters: Vec::new(), measures: Vec::new(), menu: Vec::new() };
+        for (key, text) in sections.iter().filter(|s| s.0 == "menu").flat_map(|s| &s.1) {
+            skin.menu.push(choice(key, text, &vars).map_err(|e| format!("[Menu] {key}: {e}"))?);
+        }
         for (name, pairs) in &sections {
             let s = Section { name, pairs, vars: &vars };
             let meter = match s.get("Meter").unwrap_or_default().to_lowercase().as_str() {
@@ -201,6 +212,16 @@ impl Skin {
         self.measures.push(Measure { name: key, source, update: update as u32 });
         Ok(self.measures.len() - 1)
     }
+}
+
+/// Reads `Name: value | Name: value`, the choices for the variable `key`.
+fn choice(key: &str, text: &str, vars: &Pairs) -> Result<Choice, String> {
+    let now = lookup(vars, key).ok_or("there is no such variable")?;
+    let pair = |o: &str| o.split_once(':').map(|(name, value)| (name.trim().to_string(), value.trim().to_string()));
+    let options: Option<Vec<_>> = text.split('|').map(pair).collect();
+    let options = options.ok_or("write each choice as Name: value, with | between them")?;
+    let chosen = options.iter().position(|(_, value)| value == now);
+    Ok(Choice { name: key[..1].to_uppercase() + &key[1..], options, chosen })
 }
 
 /// One section's keys, with the variables filled in.
@@ -585,6 +606,18 @@ AntiAlias=1
         let skin = parse(&ESCURO.replace("\nEscalaX=1.15", "\nEscalaX=1.3"));
         let m = texts(&skin)[0].matrix;
         assert!(near(m[0], 1.3) && near(m[4], -90.0), "{m:?}");
+    }
+
+    #[test]
+    fn menu_choices() {
+        let file = |menu: &str| format!("[Variables]\nCor=1,2,3\n[F]\nMeter=Image\nW=1\nH=1\nSolidColor=0,0,0\n[Menu]\n{menu}");
+        let skin = Skin::parse(file("Cor=Preto: 0,0,0 | Azul: 1,2,3").as_bytes()).unwrap();
+        let c = &skin.menu[0];
+        assert_eq!((c.name.as_str(), c.chosen, c.options.len()), ("Cor", Some(1), 2));
+        assert_eq!(c.options[0], ("Preto".into(), "0,0,0".into()));
+        for (menu, error) in [("Nada=A: 1", "no such variable"), ("Cor=A", "Name: value")] {
+            assert!(Skin::parse(file(menu).as_bytes()).err().unwrap().contains(error));
+        }
     }
 
     #[test]

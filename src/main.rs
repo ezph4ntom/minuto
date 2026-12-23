@@ -112,6 +112,7 @@ unsafe fn run() -> std::result::Result<(), String> {
                         match menu(&widgets, i, &folders, msg.pt) {
                             LOCK => lock(&mut widgets, i),
                             QUIT => return Ok(()),
+                            id if id >= CHOICES => choose(&mut widgets[i], id - CHOICES, &mut forecasts),
                             id if id >= WIDGETS => {
                                 if let Err(e) = toggle(&mut widgets, &folders[id - WIDGETS], msg.pt, &mut forecasts) {
                                     show_error(&e);
@@ -199,11 +200,12 @@ fn load(widget: &str, file: &str, forecasts: &mut Forecasts) -> std::result::Res
     Ok((skin, live))
 }
 
-// What the menu returns: one of these, or STYLES or WIDGETS plus an index. 0 is nothing.
+// What the menu returns: one of these, or an index added to one of the last three. 0 is nothing.
 const LOCK: usize = 1;
 const QUIT: usize = 2;
 const STYLES: usize = 1000;
 const WIDGETS: usize = 2000;
+const CHOICES: usize = 3000; // 100 for each thing that can be chosen
 
 /// Shows the right-click menu of widget `index` and returns what was chosen.
 unsafe fn menu(widgets: &[Widget], index: usize, folders: &[String], at: POINT) -> usize {
@@ -218,7 +220,7 @@ unsafe fn menu(widgets: &[Widget], index: usize, folders: &[String], at: POINT) 
         for (i, file) in widget.variants.iter().enumerate().take(WIDGETS - STYLES) {
             add(styles, check(i == widget.variant), STYLES + i, &file[..file.len() - ".ini".len()]);
         }
-        for (i, name) in folders.iter().enumerate() {
+        for (i, name) in folders.iter().enumerate().take(CHOICES - WIDGETS) {
             let on = find(widgets, name).is_some();
             // The last widget stays, because without one there is nothing to right-click.
             let last = if on && widgets.len() == 1 { MF_GRAYED } else { MF_ENABLED };
@@ -228,6 +230,16 @@ unsafe fn menu(widgets: &[Widget], index: usize, folders: &[String], at: POINT) 
         add(all, MF_POPUP, styles.0 as usize, "Style");
         add(all, MF_POPUP, shown.0 as usize, "Widgets");
         add(all, MF_SEPARATOR, 0, "");
+        for (i, choice) in widget.skin.menu.iter().enumerate() {
+            let options = new();
+            for (j, (name, _)) in choice.options.iter().enumerate().take(100) {
+                add(options, check(choice.chosen == Some(j)), CHOICES + i * 100 + j, name);
+            }
+            add(all, MF_POPUP, options.0 as usize, &choice.name);
+        }
+        if !widget.skin.menu.is_empty() {
+            add(all, MF_SEPARATOR, 0, "");
+        }
         add(all, MF_STRING, QUIT, "Quit");
 
         // A menu closes on a click elsewhere only if its window is in front. A widget must not come
@@ -245,7 +257,7 @@ unsafe fn menu(widgets: &[Widget], index: usize, folders: &[String], at: POINT) 
             }
             let _ = DestroyWindow(front);
         }
-        let _ = DestroyMenu(all); // and the two inside it
+        let _ = DestroyMenu(all); // and those inside it
         chosen
     }
 }
@@ -273,12 +285,28 @@ fn lock(widgets: &mut [Widget], index: usize) {
     blink(widgets, if locked { 1 } else { 2 });
 }
 
-/// Shows another of the widget's variants.
+/// Writes a choice from the menu in the widget's file, and shows it.
+fn choose(w: &mut Widget, id: usize, forecasts: &mut Forecasts) {
+    let choice = &w.skin.menu[id / 100];
+    let path = format!(r"{}\{}\{}", folder(), w.name, w.variants[w.variant]);
+    let result = std::fs::read_to_string(&path).map_err(|e| e.to_string()).and_then(|text| {
+        let text = settings::set(&text, "Variables", &choice.name, &choice.options[id % 100].1);
+        Skin::parse(text.as_bytes())?; // a bad choice must not reach the file
+        std::fs::write(&path, text).map_err(|e| e.to_string())
+    });
+    match result {
+        Ok(()) => restyle(w, w.variant, forecasts),
+        Err(e) => show_error(&format!("{path}\n\n{e}")),
+    }
+}
+
+/// Shows another of the widget's variants, with its centre where it was.
 fn restyle(w: &mut Widget, variant: usize, forecasts: &mut Forecasts) {
     match load(&w.name, &w.variants[variant], forecasts) {
         Ok((skin, live)) => {
+            w.at.x += w.skin.width / 2 - skin.width / 2;
             (w.skin, w.live, w.variant, w.shown) = (skin, live, variant, None);
-            save(&w.name, &[("Variant", &w.variants[variant])]);
+            save(&w.name, &[("Variant", &w.variants[variant]), ("X", &w.at.x.to_string())]);
         }
         Err(e) => show_error(&e),
     }

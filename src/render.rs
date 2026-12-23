@@ -229,20 +229,35 @@ impl Pen<'_> {
             self.target.SetTransform(&placed as *const [f32; 6] as *const _);
             let (top, bottom) = ink(&zero);
             let [red, green, blue, alpha] = t.font.color;
-            let shade = |stops: [(f32, f32); 3]| {
-                let stops = stops.map(|(position, a)| D2D1_GRADIENT_STOP {
-                    position,
-                    color: D2D1_COLOR_F { r: red, g: green, b: blue, a },
-                });
+            let shade = |[r, g, b]: [f32; 3], stops: [(f32, f32); 3]| {
+                let stops = stops.map(|(position, a)| D2D1_GRADIENT_STOP { position, color: D2D1_COLOR_F { r, g, b, a } });
                 let stops = self.target.CreateGradientStopCollection(&stops, D2D1_GAMMA_2_2, D2D1_EXTEND_MODE_CLAMP)?;
                 let mut line = D2D1_LINEAR_GRADIENT_BRUSH_PROPERTIES::default();
                 (line.startPoint.Y, line.endPoint.Y) = (-top, -bottom);
                 self.target.CreateLinearGradientBrush(&line, None, &stops)
             };
-            let body = shade([(0.0, alpha), (0.55, alpha * 0.7), (1.0, alpha * 0.85)])?;
-            let edge = shade([(0.0, 0.95), (0.5, 0.45), (1.0, 0.8)])?;
+            // The more solid the glass, the more even it is.
+            let part = |k: f32| alpha * (k + (1.0 - k) * alpha);
+            let body = shade([red, green, blue], [(0.0, part(1.0)), (0.55, part(0.6)), (1.0, part(0.8))])?;
             self.target.FillGeometry(&shape, &body, None);
-            self.target.DrawGeometry(&shape, &edge, (em * 0.009).max(1.0), None);
+            if alpha < 1.0 {
+                // Light from the top left. What a shifted copy of the letters leaves uncovered is a lit
+                // edge that gets thinner as it turns away: bright on that side, weaker on the other.
+                let light = [red, green, blue].map(|c| c + (1.0 - c) * 0.7);
+                for (shift, bright) in [(0.034, 0.07), (0.018, 0.10), (0.007, 0.85), (-0.018, 0.06), (-0.006, 0.5)] {
+                    let moved = [1.0, 0.0, 0.0, 1.0, em * shift * 0.8, em * shift];
+                    let edge = d2d.CreatePathGeometry()?;
+                    let sink = edge.Open()?;
+                    let moved = Some(&moved as *const [f32; 6] as *const _);
+                    shape.CombineWithGeometry(&shape, D2D1_COMBINE_MODE_EXCLUDE, moved, 0.1, &sink)?;
+                    sink.Close()?;
+                    let brush = shade(light, [(0.0, bright), (0.5, bright * 0.8), (1.0, bright)])?;
+                    self.target.FillGeometry(&edge, &brush, None);
+                }
+                // A faint line all around keeps the shape readable where no light falls.
+                let line = shade(light, [(0.0, 0.3), (0.5, 0.2), (1.0, 0.3)])?;
+                self.target.DrawGeometry(&shape, &line, 1.0, None);
+            }
             self.target.SetTransform(&IDENTITY as *const [f32; 6] as *const _);
             Ok(())
         }
@@ -290,5 +305,57 @@ impl Pen<'_> {
             }
             Ok(())
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::settings::set;
+
+    /// The pixels of the glass clock at 20:08, as premultiplied blue, green, red and alpha.
+    fn clock(choices: &[(&str, &str)]) -> (Skin, Vec<u8>) {
+        let mut file = include_str!("../example/Minuto/Relogio/Vidro.ini").to_string();
+        for (key, value) in choices {
+            file = set(&file, "Variables", key, value);
+        }
+        let skin = Skin::parse(file.as_bytes()).unwrap();
+        let shown = [Shown::Nothing, Shown::Text("Tue Dec 22".into()), Shown::Text("20:08".into())];
+        let mut info = BITMAPINFO::default();
+        info.bmiHeader.biSize = size_of::<BITMAPINFOHEADER>() as u32;
+        (info.bmiHeader.biWidth, info.bmiHeader.biHeight) = (skin.width, -skin.height);
+        (info.bmiHeader.biPlanes, info.bmiHeader.biBitCount) = (1, 32);
+        unsafe {
+            let (dc, mut bits) = (CreateCompatibleDC(None), std::ptr::null_mut());
+            let bitmap = CreateDIBSection(Some(dc), &info, DIB_RGB_COLORS, &mut bits, None, 0).unwrap();
+            SelectObject(dc, bitmap.into());
+            paint(dc, &skin, &shown).unwrap();
+            let pixels = std::slice::from_raw_parts(bits as *const u8, (skin.width * skin.height * 4) as usize).to_vec();
+            let _ = DeleteDC(dc);
+            let _ = DeleteObject(bitmap.into());
+            (skin, pixels)
+        }
+    }
+    //DUMP
+    #[test]
+    fn every_choice_fits() {
+        let menu = clock(&[]).0.menu;
+        let options = |name: &str| menu.iter().find(|c| c.name == name).unwrap().options.clone();
+        for (_, font) in options("Font") {
+            for (_, size) in options("Size") {
+                let (skin, pixels) = clock(&[("Font", &font), ("Size", &size), ("Weight", "700")]);
+                let (w, h) = (skin.width as usize, skin.height as usize);
+                // Around the drawing there is only the background, which is nearly invisible.
+                let empty = |x: usize, y: usize| pixels[(y * w + x) * 4 + 3] <= 2;
+                assert!((0..h).all(|y| empty(3, y) && empty(w - 4, y)), "{font} {size}: too wide");
+                assert!((0..w).all(|x| empty(x, 3) && empty(x, h - 4)), "{font} {size}: too tall");
+            }
+        }
+    }
+
+    #[test]
+    fn solid_is_solid() {
+        let most = |glass| clock(&[("Glass", glass)]).1.chunks(4).filter(|p| p[3] == 255).count();
+        assert!(most("255") > 10_000 && most("60") < 1_000);
     }
 }
